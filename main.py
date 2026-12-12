@@ -17,6 +17,7 @@ UA = "KateMobileAndroid/112 (Android 14; SDK 34; arm64-v8a; samsung SM-G998B; ru
 HEADERS = {"User-Agent": UA, "Accept-Language": "ru-RU,ru;q=0.9"}
 
 YANDEX_API = "https://api.music.yandex.ru"
+YANDEX_PAGE_SIZE = 500
 RE_YANDEX_LINK = re.compile(
     r"""(?<![\w./:@+-])(?:(?:https?:)?//)?music\.yandex\.(?:ru|com|by|kz)(/[^\s?#<>"'«»]+)""",
     re.I,
@@ -168,21 +169,30 @@ def fetch_yandex_tracks(url):
     if path.startswith("/playlists/"):
         path = "/playlist/" + path.removeprefix("/playlists/")
 
-    params = {"richTracks": "true", "resumeStream": "false"}
+    params = {"richTracks": "true", "resumeStream": "false", "page": 0, "pageSize": YANDEX_PAGE_SIZE}
     tracks, seen_ids = [], set()
     has_items = False
     page = 0
     while True:
         try:
-            response = requests.get(f"{YANDEX_API}{path}", params=params, timeout=15)
-            if response.status_code in (401, 403, 404):
-                raise PlaylistReadError(
-                    "Плейлист Яндекс Музыки недоступен. Проверьте ссылку и откройте доступ к плейлисту."
-                )
-            response.raise_for_status()
+            response = requests.get(f"{YANDEX_API}{path}", params=params, timeout=(5, 20))
+        except requests.Timeout as exc:
+            raise PlaylistReadError("Яндекс Музыка не успела ответить серверу бота. Попробуйте ещё раз.") from exc
+        except requests.ConnectionError as exc:
+            raise PlaylistReadError("Сервер бота не смог подключиться к API Яндекс Музыки.") from exc
+        except requests.RequestException as exc:
+            raise PlaylistReadError("Соединение с API Яндекс Музыки прервалось. Попробуйте ещё раз.") from exc
+
+        if response.status_code in (401, 403, 404):
+            raise PlaylistReadError(
+                "Плейлист Яндекс Музыки недоступен. Проверьте ссылку и откройте доступ к плейлисту."
+            )
+        if not 200 <= response.status_code < 300:
+            raise PlaylistReadError(f"API Яндекс Музыки вернуло HTTP {response.status_code}.")
+        try:
             data = response.json()
-        except (requests.RequestException, ValueError) as exc:
-            raise PlaylistReadError("Яндекс Музыка не ответила. Попробуйте ещё раз.") from exc
+        except ValueError as exc:
+            raise PlaylistReadError("API Яндекс Музыки вернуло ответ без списка треков. Попробуйте ещё раз.") from exc
 
         playlist = data.get("result") if isinstance(data, dict) else None
         if not isinstance(playlist, dict):
@@ -454,9 +464,16 @@ def start_comparison(m, uid):
             A, seen_a = [], set()
             for item in A_raw:
                 if item[2] not in seen_a: seen_a.add(item[2]); A.append(item)
-            bot.edit_message_text(f"считаю… A: <b>{len(A)}</b> {ru_tracks(len(A))};\nтяну B…", m.chat.id, status)
-            side = "b"
-            B_raw = comparison_tracks(comparison, side)
+            same_yandex_playlist = (
+                comparison["a_service"] == comparison["b_service"] == "yandex"
+                and comparison["a_url"] == comparison["b_url"]
+            )
+            if same_yandex_playlist:
+                B_raw = A_raw
+            else:
+                bot.edit_message_text(f"считаю… A: <b>{len(A)}</b> {ru_tracks(len(A))};\nтяну B…", m.chat.id, status)
+                side = "b"
+                B_raw = comparison_tracks(comparison, side)
             if state.get(uid) is not comparison:
                 return
             B, seen_b = [], set()
