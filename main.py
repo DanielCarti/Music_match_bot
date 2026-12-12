@@ -1,12 +1,11 @@
 # main.py — Музыкальный бот для сравнения плейлистов
 import os, re, csv, io, time, json, html, threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from functools import partial
 from urllib.parse import parse_qs, urljoin, urlsplit
 import requests, telebot, vkpymusic
 from telebot import types
 from dotenv import load_dotenv
-from vkpymusic.vk_api import VkApiException
+from vkpymusic.vk_api import VkApiException, VkApiRequestBuilder, make_request
 
 load_dotenv()
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
@@ -275,25 +274,44 @@ def fetch_vk_tracks(url):
     playlist = RE_VK_PLAYLIST.fullmatch(path)
     try:
         if playlist:
-            owner, playlist_id, key = playlist.groups()
-            read_page = partial(
-                vk.get_songs_by_playlist_id, user_id=int(owner), playlist_id=int(playlist_id), access_key=key or "",
-            )
+            owner, playlist_id_text, key = playlist.groups()
+            uid, playlist_id, access_key = int(owner), int(playlist_id_text), key or ""
         else:
             audios = RE_VK_AUDIOS_PAGE.fullmatch(path)
             name = audios.group(1) if audios else path.lstrip("/")
             if re.fullmatch(r"id[0-9]+", name):
                 name = name.removeprefix("id")
             uid = int(name) if re.fullmatch(r"-?[0-9]+", name) else vk_resolve_id(name, token)
-            read_page = partial(vk.get_songs_by_userid, user_id=uid)
+            playlist_id, access_key = None, None
 
         songs = []
         page_size = 100
-        for offset in range(0, 5000, page_size):
-            page = read_page(count=page_size, offset=offset)
-            songs.extend(page)
-            if len(page) < page_size:
-                break
+        offset = 0
+        total = None
+        while total is None or offset < total:
+            request = VkApiRequestBuilder.build_req_get(
+                uid, count=page_size, offset=offset, playlist_id=playlist_id, access_key=access_key,
+            )
+            vk.fill_user_agent_and_token(request)
+            try:
+                page = make_request(request).data
+            except VkApiException as exc:
+                if exc.error_code != 6:
+                    raise
+                time.sleep(1)
+                page = make_request(request).data
+
+            if not isinstance(page, dict):
+                raise PlaylistReadError("VK вернул неожиданный ответ при загрузке треков.")
+            page_total = page.get("count")
+            items = page.get("items", [] if page_total == 0 else None)
+            if not isinstance(page_total, int) or page_total < 0 or not isinstance(items, list):
+                raise PlaylistReadError("VK не вернул список треков и общее количество записей.")
+
+            total = page_total if total is None else min(total, page_total)
+            songs.extend(items)
+            # Короткая страница может быть в середине списка. Перекрытия убираются при сравнении.
+            offset += len(items) or page_size
     except VkApiException as exc:
         raise vk_error(exc.error_code if isinstance(exc.error_code, int) else 0) from None
     except (OSError, ValueError):
@@ -302,13 +320,18 @@ def fetch_vk_tracks(url):
     tracks = process_vk_tracks(songs)
     if not tracks:
         raise PlaylistReadError("VK не вернул треки. Проверьте ссылку и доступ к аудиозаписям.")
+    print(f"Всего по данным VK — {total}. Уникальных треков в сравнении — {len(tracks)}.", flush=True)
     return tracks
 
 def process_vk_tracks(tracks):
     out, seen = [], set()
     for t in tracks:
-        title = str(getattr(t, "title", "") or (t.get("title") if isinstance(t, dict) else "")).strip()
-        artist = str(getattr(t, "artist", "") or (t.get("artist") if isinstance(t, dict) else "")).strip()
+        if isinstance(t, dict):
+            title, artist = t.get("title"), t.get("artist")
+        else:
+            title, artist = getattr(t, "title", None), getattr(t, "artist", None)
+        title = str(title or "").strip()
+        artist = str(artist or "").strip()
         if title and artist:
             n = normalize(artist, title); 
             if n not in seen: seen.add(n); out.append((artist, title, n))
