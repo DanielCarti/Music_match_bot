@@ -1,9 +1,12 @@
 # main.py — Музыкальный бот для сравнения плейлистов
 import os, re, csv, io, time, json, html, threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from functools import partial
+from urllib.parse import parse_qs, urljoin, urlsplit
 import requests, telebot, vkpymusic
 from telebot import types
 from dotenv import load_dotenv
+from vkpymusic.vk_api import VkApiException
 
 load_dotenv()
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
@@ -13,14 +16,35 @@ bot = telebot.TeleBot(TOKEN, parse_mode="HTML")
 UA = "KateMobileAndroid/112 (Android 14; SDK 34; arm64-v8a; samsung SM-G998B; ru)"
 HEADERS = {"User-Agent": UA, "Accept-Language": "ru-RU,ru;q=0.9"}
 
-RE_YANDEX = re.compile(r'music\.yandex\.ru/(?:users/([^/]+)/playlists/(\d+)|iframe/playlist/([^/]+)/(\d+))')
+YANDEX_API = "https://api.music.yandex.ru"
+RE_YANDEX_LINK = re.compile(
+    r"""(?<![\w./:@+-])(?:(?:https?:)?//)?music\.yandex\.(?:ru|com|by|kz)(/[^\s?#<>"'«»]+)""",
+    re.I,
+)
+RE_YANDEX_OWNER_PATH = re.compile(
+    r"/(?:users/([a-z0-9_][a-z0-9_.-]*)/playlists|iframe/playlist/([a-z0-9_][a-z0-9_.-]*))/([^/]+)",
+    re.I,
+)
+RE_YANDEX_UUID = re.compile(r"(?:[a-z]{2}\.)?[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
 RE_SPOTIFY = re.compile(r'open\.spotify\.com/(playlist|album|track)/[a-zA-Z0-9]+')
-RE_VK_PLAYLIST = re.compile(r'vk\.com/music/(?:playlist|album)/(-?[0-9]+)_([0-9]+)')
-RE_VK_AUDIO = re.compile(r'audio_playlist(-?[0-9]+)_([0-9]+)')
-RE_VK_AUDIOS_PAGE = re.compile(r'vk\.com/audios(-?\d+)')
-RE_VK_PROFILE = re.compile(r'vk\.com/([a-zA-Z0-9._]+)')
-RE_BOOM = re.compile(r'share\.boom\.ru/playlist/(\d+)')
+VK_PLAYLIST_ID = r"(-?[0-9]+)_([0-9]+)(?:_([a-zA-Z0-9_-]+))?"
+RE_VK_LINK = re.compile(
+    r"""(?<![\w./:@+-])(?:(?:https?:)?//)?((?:(?:m|www|music)\.)?vk\.(?:com|ru)/[^\s<>"'«»]+)""",
+    re.I,
+)
+RE_VK_PLAYLIST = re.compile(rf"/music/(?:playlist|album)/{VK_PLAYLIST_ID}")
+RE_VK_AUDIO = re.compile(rf"audio_playlist{VK_PLAYLIST_ID}")
+RE_VK_AUDIOS_PAGE = re.compile(r"/audios(-?[0-9]+)")
+RE_VK_PROFILE = re.compile(r"/([a-zA-Z0-9._]+)")
+RE_VK_SHORT = re.compile(
+    r"(?<![\w./:@+-])(?:(?:https?:)?//)?(music\.vk\.com/link/[a-zA-Z0-9]+|share\.boom\.ru/playlist/[0-9]+)"
+    r"(?=$|[/?#\s.,!)])",
+    re.I,
+)
+VK_RESERVED_PAGES = {"audio", "audios", "away.php", "feed", "groups", "im", "link", "music", "settings", "video"}
 RE_IFRAME_SRC = re.compile(r'src="([^"]+)"')
+START_BUTTON = "▶️ Начать сравнение"
+CANCEL_BUTTON = "✖️ Отменить"
 
 state = {}
 
@@ -33,31 +57,99 @@ def ru_tracks(n: int) -> str:
 def reset_state(uid):
     state[uid] = {"stage": "await_a", "a_url": None, "b_url": None, "a_service": None, "b_service": None, "a_tracks": None, "b_tracks": None, "matches": None}
 
+def yandex_playlist_path(text):
+    for link in RE_YANDEX_LINK.finditer(text):
+        path = link.group(1).rstrip("/.,!)]}")
+        owner_path = RE_YANDEX_OWNER_PATH.fullmatch(path)
+        if owner_path:
+            login, iframe_owner, playlist_id = owner_path.groups()
+            if re.fullmatch(r"[0-9]+", playlist_id):
+                return f"/users/{login or iframe_owner}/playlists/{playlist_id}"
+        elif path.startswith("/playlists/"):
+            playlist_id = path.removeprefix("/playlists/")
+        else:
+            continue
+
+        if RE_YANDEX_UUID.fullmatch(playlist_id):
+            return f"/playlists/{playlist_id.lower()}"
+    return None
+
+def vk_playlist_url(match, access_key=""):
+    owner, playlist_id, key = match.groups()
+    key = key or access_key
+    suffix = f"_{key}" if re.fullmatch(r"[a-zA-Z0-9_-]+", key) else ""
+    return f"https://vk.com/music/playlist/{owner}_{playlist_id}{suffix}"
+
+def vk_url(text, playlists_only=False):
+    for match in RE_VK_LINK.finditer(text):
+        url = urlsplit("https://" + match.group(1).rstrip(".,!)]}"))
+        path = url.path.rstrip("/")
+        params = parse_qs(url.query)
+        playlist = RE_VK_PLAYLIST.fullmatch(path) or RE_VK_AUDIO.fullmatch(path.lstrip("/"))
+        if not playlist:
+            for param in ("z", "act"):
+                name = params.get(param, [""])[0].strip("/").split("/", 1)[0]
+                playlist = RE_VK_AUDIO.fullmatch(name)
+                if playlist:
+                    break
+        if playlist:
+            return vk_playlist_url(playlist, params.get("access_key", [""])[0])
+        if playlists_only:
+            continue
+
+        profile = RE_VK_PROFILE.fullmatch(path)
+        if profile:
+            name = profile.group(1)
+            if name.lower() not in VK_RESERVED_PAGES and not name.startswith("audio_playlist"):
+                return f"https://vk.com{path}"
+    return None
+
+def resolve_vk_share(url):
+    try:
+        response = requests.get(url, headers=HEADERS, timeout=10, allow_redirects=False)
+        response.raise_for_status()
+    except requests.RequestException as exc:
+        raise ValueError("Не удалось открыть короткую ссылку VK. Пришлите прямую ссылку на плейлист.") from exc
+
+    target = urljoin(url, response.headers.get("Location", ""))
+    playlist = vk_url(target, playlists_only=True)
+    if playlist:
+        return playlist
+
+    redirect = urlsplit(target)
+    if redirect.hostname in {"vk.com", "vk.ru"} and redirect.path == "/away.php":
+        tracker = urlsplit(parse_qs(redirect.query).get("to", [""])[0])
+        if tracker.hostname == "trk.mail.ru":
+            playlist_id = parse_qs(tracker.query).get("vk_playlist_id", [""])[0]
+            match = RE_VK_AUDIO.fullmatch("audio_playlist" + playlist_id)
+            if match:
+                return vk_playlist_url(match)
+
+    playlist = vk_url(html.unescape(response.text), playlists_only=True)
+    if playlist:
+        return playlist
+    raise ValueError("Не удалось развернуть короткую ссылку VK. Пришлите прямую ссылку на плейлист.")
+
 def canon_url(s):
+    yandex_path = yandex_playlist_path(s)
+    if yandex_path:
+        return "yandex", f"https://music.yandex.ru{yandex_path}"
     if '<iframe' in s:
         m = RE_IFRAME_SRC.search(s)
         if m: s = m.group(1)
-    s = s.strip().split('?')[0]
-    if RE_YANDEX.search(s):
-        m = RE_YANDEX.search(s)
-        u, p = (m.group(1), m.group(2)) if m.group(1) else (m.group(3), m.group(4))
-        return "yandex", f"https://music.yandex.ru/users/{u}/playlists/{p}"
-    if RE_SPOTIFY.search(s): return "spotify", s
-    if RE_VK_PLAYLIST.search(s): return "vk", RE_VK_PLAYLIST.search(s).group(0)
-    if RE_VK_AUDIO.search(s):
-        m = RE_VK_AUDIO.search(s)
-        return "vk", f"https://vk.com/music/playlist/{m.group(1)}_{m.group(2)}"
-    if RE_VK_AUDIOS_PAGE.search(s): return "vk", f"https://vk.com/audios{RE_VK_AUDIOS_PAGE.search(s).group(1)}"
-    if RE_BOOM.search(s):
-        try:
-            r = requests.get(f"https://{RE_BOOM.search(s).group(0)}", headers=HEADERS, timeout=10, allow_redirects=True)
-            m = RE_VK_PLAYLIST.search(r.text) or RE_VK_PLAYLIST.search(r.url)
-            if m: return "vk", m.group(0)
-        except: pass
-        raise ValueError("Не удалось развернуть ссылку BOOM.")
-    if RE_VK_PROFILE.search(s):
-        name = RE_VK_PROFILE.search(s).group(1)
-        if name not in ["feed", "im", "groups", "video", "settings", "music", "audios"]: return "vk", f"https://vk.com/{name}"
+    s = s.strip()
+    spotify = s.split("?", 1)[0]
+    if RE_SPOTIFY.search(spotify):
+        return "spotify", spotify
+    vk = vk_url(s)
+    if vk:
+        return "vk", vk
+    short_link = RE_VK_SHORT.search(s)
+    if short_link:
+        return "vk", resolve_vk_share("https://" + short_link.group(1))
+    audio_playlist = RE_VK_AUDIO.fullmatch(s)
+    if audio_playlist:
+        return "vk", vk_playlist_url(audio_playlist)
     raise ValueError("Нужна ссылка на Яндекс, Spotify или VK")
 
 def normalize(artist, title):
@@ -66,71 +158,141 @@ def normalize(artist, title):
     t = re.sub(r'[^a-zа-я0-9]+', '', re.sub(r'[\(\[\{].*?[\)\]\}]|\bfeat\.?\b|\bft\.?\b', '', title.lower()), flags=re.U)
     return "|".join(clean_a) + "||" + t
 
-def fetch_yandex_tracks(url):
-    m = re.search(r'users/([^/]+)/playlists/(\d+)', url)
-    u, pid = m.group(1), m.group(2)
-    all_t, seen_ids = [], set()
-    for p in range(30):
-        try:
-            r = requests.get(f"https://music.yandex.ru/handlers/playlist.jsx?owner={u}&kinds={pid}&light=false&page={p}&page-size=200", headers=HEADERS, timeout=10)
-            data = r.json()
-            lst = data.get("playlist", {}).get("tracks", [])
-            if not lst: break
-            new_added = 0
-            for item in lst:
-                t = item.get("track", item)
-                tid = str(t.get("id"))
-                if tid in seen_ids: continue
-                seen_ids.add(tid)
-                title, artist = t.get("title", ""), ", ".join([a.get("name") for a in t.get("artists", [])])
-                if title and artist:
-                    all_t.append((artist, title, normalize(artist, title)))
-                    new_added += 1
-            if new_added == 0 or len(lst) < 200: break
-        except: break
-    return all_t
+class PlaylistReadError(RuntimeError):
+    pass
 
-def vk_resolve_id(name):
-    token = os.getenv("VK_ACCESS_TOKEN")
-    try:
-        r = requests.get(f"https://api.vk.com/method/utils.resolveScreenName?screen_name={name}&access_token={token}&v=5.131", timeout=10)
-        data = r.json()
-        if "response" in data and isinstance(data["response"], dict): return data["response"].get("object_id")
-    except: pass
-    return None
+def fetch_yandex_tracks(url):
+    path = yandex_playlist_path(url)
+    if path is None:
+        raise PlaylistReadError("Пришлите ссылку на плейлист Яндекс Музыки.")
+    if path.startswith("/playlists/"):
+        path = "/playlist/" + path.removeprefix("/playlists/")
+
+    params = {"richTracks": "true", "resumeStream": "false"}
+    tracks, seen_ids = [], set()
+    has_items = False
+    page = 0
+    while True:
+        try:
+            response = requests.get(f"{YANDEX_API}{path}", params=params, timeout=15)
+            if response.status_code in (401, 403, 404):
+                raise PlaylistReadError(
+                    "Плейлист Яндекс Музыки недоступен. Проверьте ссылку и откройте доступ к плейлисту."
+                )
+            response.raise_for_status()
+            data = response.json()
+        except (requests.RequestException, ValueError) as exc:
+            raise PlaylistReadError("Яндекс Музыка не ответила. Попробуйте ещё раз.") from exc
+
+        playlist = data.get("result") if isinstance(data, dict) else None
+        if not isinstance(playlist, dict):
+            raise PlaylistReadError("Яндекс Музыка вернула неожиданный ответ. Попробуйте ещё раз.")
+        track_count = playlist.get("trackCount")
+        items = playlist.get("tracks", [] if track_count == 0 else None)
+        if not isinstance(items, list) or (isinstance(track_count, int) and len(items) < track_count):
+            raise PlaylistReadError("Яндекс Музыка вернула неполный список треков. Попробуйте ещё раз.")
+
+        has_items |= bool(items)
+        for item in items:
+            track = item.get("track", item) if isinstance(item, dict) else None
+            if not isinstance(track, dict):
+                continue
+            title = track.get("title")
+            artists = track.get("artists") or []
+            artist = ", ".join(a["name"] for a in artists if isinstance(a, dict) and a.get("name"))
+            track_id = str(track.get("id") or item.get("id") or "")
+            if title and artist and track_id not in seen_ids:
+                if track_id:
+                    seen_ids.add(track_id)
+                tracks.append((artist, title, normalize(artist, title)))
+
+        pager = playlist.get("pager") or {}
+        if not pager or pager.get("total") == 0:
+            break
+        page_size, total = pager.get("perPage"), pager.get("total")
+        if pager.get("page") != page or not isinstance(page_size, int) or page_size <= 0 or not isinstance(total, int):
+            raise PlaylistReadError("Не удалось получить весь плейлист Яндекс Музыки. Попробуйте ещё раз.")
+        if (page + 1) * page_size >= total:
+            break
+        page += 1
+        params.update(page=page, pageSize=page_size)
+
+    if has_items and not tracks:
+        raise PlaylistReadError("В плейлисте Яндекс Музыки нет треков с названием и исполнителем.")
+    return tracks
+
+def vk_error(code):
+    if code in (5, 27, 28):
+        reason = "VK отклонил авторизацию. Проверьте пользовательский VK_ACCESS_TOKEN на сервере."
+    elif code in (7, 15, 200, 201, 203):
+        reason = "VK ограничил доступ к аудио. Проверьте права токена и доступность плейлиста по ссылке."
+    elif code in (6, 9, 29):
+        reason = "VK ограничил частоту запросов. Попробуйте позже."
+    else:
+        reason = "VK не смог прочитать аудио."
+    return PlaylistReadError(f"{reason} Код VK: {code}.")
+
+def vk_resolve_id(name, token):
+    response = requests.post(
+        "https://api.vk.com/method/utils.resolveScreenName",
+        data={"screen_name": name, "access_token": token, "v": "5.131"},
+        timeout=10,
+    )
+    response.raise_for_status()
+    data = response.json()
+    error = data.get("error")
+    if isinstance(error, dict):
+        code = error.get("error_code")
+        raise vk_error(code if isinstance(code, int) else 0)
+    result = data.get("response")
+    if isinstance(result, dict) and isinstance(result.get("object_id"), int):
+        uid = result["object_id"]
+        if result.get("type") in {"group", "page", "event"}:
+            return -uid
+        return uid
+    raise PlaylistReadError("VK не нашёл профиль. Пришлите ссылку на плейлист или страницу аудиозаписей.")
 
 def fetch_vk_tracks(url):
-    vk = vkpymusic.Service(user_agent=UA, token=os.getenv("VK_ACCESS_TOKEN"))
-    all_t = []
-    m_pl = RE_VK_PLAYLIST.search(url) or RE_VK_AUDIO.search(url)
-    if m_pl and "audios" not in url:
-        try:
-            oid, pid, akey = (int(m_pl.group(1)), int(m_pl.group(2)), m_pl.group(3)) if "audio_playlist" in url else (int(m_pl.group(2)), int(m_pl.group(3)), m_pl.group(4) if len(m_pl.groups())>=4 else "")
-            for off in range(0, 5000, 100):
-                tracks = vk.get_songs_by_playlist_id(user_id=oid, playlist_id=pid, access_key=akey, count=100, offset=off)
-                if not tracks: break
-                all_t.extend(tracks); 
-                if len(tracks) < 10: break
-            if all_t: return process_vk_tracks(all_t)
-        except: pass
-    uid = None
-    m_audios = RE_VK_AUDIOS_PAGE.search(url)
-    if m_audios: uid = int(m_audios.group(1))
-    else:
-        m_prof = RE_VK_PROFILE.search(url)
-        if m_prof:
-            name = m_prof.group(1)
-            uid = int(name[2:]) if name.startswith("id") and name[2:].isdigit() else (int(name) if name.isdigit() else vk_resolve_id(name))
-    if uid:
-        try:
-            for off in range(0, 5000, 200):
-                tracks = vk.get_songs_by_userid(user_id=uid, count=200, offset=off)
-                if not tracks: break
-                all_t.extend(tracks); 
-                if len(tracks) < 50: break
-            if all_t: return process_vk_tracks(all_t)
-        except: pass
-    raise ValueError("VK аудио недоступны. Проверьте настройки приватности.")
+    canonical = vk_url(url)
+    if not canonical:
+        raise PlaylistReadError("Пришлите ссылку на плейлист, профиль или страницу аудиозаписей VK.")
+    token = os.getenv("VK_ACCESS_TOKEN", "").strip()
+    if not token:
+        raise PlaylistReadError("Для VK Музыки на сервере не задан VK_ACCESS_TOKEN.")
+
+    vk = vkpymusic.Service(user_agent=UA, token=token)
+    path = urlsplit(canonical).path
+    playlist = RE_VK_PLAYLIST.fullmatch(path)
+    try:
+        if playlist:
+            owner, playlist_id, key = playlist.groups()
+            read_page = partial(
+                vk.get_songs_by_playlist_id, user_id=int(owner), playlist_id=int(playlist_id), access_key=key or "",
+            )
+        else:
+            audios = RE_VK_AUDIOS_PAGE.fullmatch(path)
+            name = audios.group(1) if audios else path.lstrip("/")
+            if re.fullmatch(r"id[0-9]+", name):
+                name = name.removeprefix("id")
+            uid = int(name) if re.fullmatch(r"-?[0-9]+", name) else vk_resolve_id(name, token)
+            read_page = partial(vk.get_songs_by_userid, user_id=uid)
+
+        songs = []
+        page_size = 100
+        for offset in range(0, 5000, page_size):
+            page = read_page(count=page_size, offset=offset)
+            songs.extend(page)
+            if len(page) < page_size:
+                break
+    except VkApiException as exc:
+        raise vk_error(exc.error_code if isinstance(exc.error_code, int) else 0) from None
+    except (OSError, ValueError):
+        raise PlaylistReadError("VK Музыка не ответила. Попробуйте ещё раз.") from None
+
+    tracks = process_vk_tracks(songs)
+    if not tracks:
+        raise PlaylistReadError("VK не вернул треки. Проверьте ссылку и доступ к аудиозаписям.")
+    return tracks
 
 def process_vk_tracks(tracks):
     out, seen = [], set()
@@ -154,21 +316,34 @@ def back_menu_markup():
     markup.add(types.InlineKeyboardButton("🔙 Назад к выбору", callback_data="back_to_help"))
     return markup
 
+def controls_markup():
+    markup = types.ReplyKeyboardMarkup(resize_keyboard=True, is_persistent=True)
+    markup.row(types.KeyboardButton(START_BUTTON), types.KeyboardButton(CANCEL_BUTTON))
+    return markup
+
 def show_main_menu(chat_id, message_id=None):
-    text = (
-        "👋 <b>Привет! Я бот для сравнения плейлистов.</b>\n\n"
-        "Я помогу найти общие треки в Яндекс.Музыке, VK и Spotify.\n\n"
-        "🚀 <b>Главная фишка:</b> Вы можете сравнивать плейлисты из <b>разных сервисов</b> между собой (например, Яндекс ↔ VK).\n\n"
-        "Чтобы начать, просто пришлите мне <b>первую ссылку</b> или <b>файл</b>.\n"
-        "Помощь по кнопкам ниже:"
+    help_text = "Как получить ссылку или файл"
+    if message_id is not None:
+        bot.edit_message_text(help_text, chat_id, message_id, reply_markup=main_menu_markup())
+        return
+    bot.send_message(
+        chat_id,
+        "👋 Я сравниваю плейлисты Яндекс Музыки, VK и Spotify. Пришлите первую ссылку или файл.",
+        reply_markup=controls_markup(),
     )
-    try:
-        if message_id: bot.edit_message_text(text, chat_id, message_id, reply_markup=main_menu_markup())
-        else: bot.send_message(chat_id, text, reply_markup=main_menu_markup())
-    except: pass
+    bot.send_message(chat_id, help_text, reply_markup=main_menu_markup())
 
 @bot.message_handler(commands=['start', 'help'])
-def cmd_start(m): reset_state(m.from_user.id); show_main_menu(m.chat.id)
+@bot.message_handler(func=lambda m: m.text == START_BUTTON)
+def cmd_start(m):
+    reset_state(m.from_user.id)
+    show_main_menu(m.chat.id)
+
+@bot.message_handler(commands=['cancel'])
+@bot.message_handler(func=lambda m: m.text == CANCEL_BUTTON)
+def cmd_cancel(m):
+    reset_state(m.from_user.id)
+    bot.send_message(m.chat.id, "Сравнение отменено. Пришлите первую ссылку или файл.", reply_markup=controls_markup())
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("info_") or call.data == "back_to_help")
 def info_handler(call):
@@ -183,20 +358,19 @@ def info_handler(call):
         )
     elif call.data == "info_yandex":
         text = (
-            "🟡 <b>Инструкция для Яндекс.Музыки:</b>\n\n"
-            "💻 <b>На компьютере или в браузере:</b>\n"
-            "Зайдите в раздел 'Коллекция' -> 'Мне нравится', нажмите на три точки (слева от кнопки загрузки) -> выберите 'HTML-код' -> нажмите желтую кнопку <b>'Скопировать'</b>. Пришлите этот текст мне!\n\n"
-            "📱 <b>В мобильном приложении:</b>\n"
-            "Зайдите в 'Коллекции' (иконка сердечка справа внизу) -> выберите 'Мне нравится', нажмите на три точки вверху -> <b>'Поделиться'</b> -> выберите Telegram или скопируйте ссылку."
+            "🟡 <b>Как сравнить плейлист Яндекс Музыки:</b>\n\n"
+            "Откройте плейлист, например «Мне нравится». В меню с тремя точками "
+            "нажмите <b>«Поделиться» → «Скопировать ссылку»</b> и пришлите её в чат.\n\n"
+            "Если плейлист закрыт, отключите параметр «Приватный плейлист» "
+            "в его меню на сайте или в приложении для компьютера."
         )
     elif call.data == "info_vk":
         text = (
-            "🔵 <b>Инструкция для VK Музыки:</b>\n\n"
-            "📱 <b>На телефоне:</b>\n"
-            "В приложении нет кнопки 'Поделиться' для всех аудио сразу. Просто <b>пришлите ссылку на свой профиль</b> (Три точки в профиле -> Скопировать ссылку).\n\n"
-            "💻 <b>На компьютере:</b>\n"
-            "Зайдите в раздел 'Мои Аудиозаписи' и скопируйте ссылку из адресной строки браузера или пришлите ссылку на любой созданный вами плейлист.\n\n"
-            "⚠️ <b>Важно:</b> Убедитесь, что в настройках приватности ваш список аудиозаписей открыт для <b>Всех пользователей</b>."
+            "🔵 <b>Как сравнить плейлист VK Музыки:</b>\n\n"
+            "Откройте плейлист, выберите <b>«Поделиться» → «Скопировать ссылку»</b> "
+            "и пришлите её целиком.\n\n"
+            "Чтобы сравнить все аудиозаписи профиля, пришлите ссылку на профиль или его аудиозаписи. "
+            "Проверьте, что список аудиозаписей открыт."
         )
     try: bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=back_menu_markup(), disable_web_page_preview=True)
     except: pass
@@ -206,6 +380,9 @@ def handle_file(m):
     uid = m.from_user.id
     if uid not in state: reset_state(uid)
     
+    if state[uid]["stage"] == "comparing":
+        bot.reply_to(m, "⌛ Сравнение уже идёт.")
+        return
     if state[uid].get("stage") == "await_format":
         bot.reply_to(m, "⚠️ <b>Сначала выберите формат для списка совпадений выше</b> или нажмите кнопку «🔄 Новый Мэтч».")
         return
@@ -224,7 +401,7 @@ def handle_file(m):
             state[uid].update({"a_service": "file", "a_tracks": parsed, "stage": "await_b"})
             bot.reply_to(m, f"✅ <b>Файл с треками принят!</b> ({len(parsed)} {ru_tracks(len(parsed))})\n\nТеперь пришлите вторую ссылку или еще один файл.")
         else:
-            state[uid].update({"b_service": "file", "b_tracks": parsed, "stage": None})
+            state[uid].update({"b_service": "file", "b_tracks": parsed, "stage": "comparing"})
             start_comparison(m, uid)
     except Exception as e: bot.reply_to(m, f"❌ Ошибка файла: {e}")
 
@@ -233,6 +410,9 @@ def handle_text(m):
     uid, text = m.from_user.id, m.text.strip()
     if uid not in state: reset_state(uid)
     
+    if state[uid]["stage"] == "comparing":
+        bot.reply_to(m, "⌛ Сравнение уже идёт.")
+        return
     if state[uid].get("stage") == "await_format":
         bot.reply_to(m, "⚠️ <b>Сначала выберите формат для списка совпадений выше</b> или нажмите кнопку «🔄 Новый Мэтч».")
         return
@@ -248,32 +428,49 @@ def handle_text(m):
             state[uid].update({"a_service": service, "a_url": url, "stage": "await_b"})
             bot.reply_to(m, f"✅ <b>Плейлист из {s_name} принят!</b>\n\nТеперь пришлите вторую ссылку или файл.")
         else:
-            state[uid].update({"b_service": service, "b_url": url, "stage": None})
+            state[uid].update({"b_service": service, "b_url": url, "stage": "comparing"})
             start_comparison(m, uid)
     except Exception as e: bot.reply_to(m, f"❌ {e}")
 
+def comparison_tracks(comparison, side):
+    tracks = comparison[f"{side}_tracks"]
+    if tracks is not None:
+        return tracks
+    url = comparison[f"{side}_url"]
+    if comparison[f"{side}_service"] == "yandex":
+        return fetch_yandex_tracks(url)
+    return fetch_vk_tracks(url)
+
 def start_comparison(m, uid):
-    status = bot.send_message(m.chat.id, "⌛ Считаю…").message_id
+    comparison = state[uid]
+
     def work():
+        side = "a"
         try:
-            A_raw = state[uid]["a_tracks"] if state[uid].get("a_tracks") else fetch_yandex_tracks(state[uid]["a_url"]) if state[uid]["a_service"] == "yandex" else fetch_vk_tracks(state[uid]["a_url"])
+            status = bot.send_message(m.chat.id, "⌛ Считаю…").message_id
+            A_raw = comparison_tracks(comparison, side)
+            if state.get(uid) is not comparison:
+                return
             A, seen_a = [], set()
             for item in A_raw:
                 if item[2] not in seen_a: seen_a.add(item[2]); A.append(item)
             bot.edit_message_text(f"считаю… A: <b>{len(A)}</b> {ru_tracks(len(A))};\nтяну B…", m.chat.id, status)
-            B_raw = state[uid]["b_tracks"] if state[uid].get("b_tracks") else fetch_yandex_tracks(state[uid]["b_url"]) if state[uid]["b_service"] == "yandex" else fetch_vk_tracks(state[uid]["b_url"])
+            side = "b"
+            B_raw = comparison_tracks(comparison, side)
+            if state.get(uid) is not comparison:
+                return
             B, seen_b = [], set()
             for item in B_raw:
                 if item[2] not in seen_b: seen_b.add(item[2]); B.append(item)
             B_set = {x[2] for x in B}
             matches = [(a, t) for a, t, n in A if n in B_set]
-            state[uid]["matches"] = matches; la, lb, n = len(A), len(B), len(matches)
+            comparison["matches"] = matches; la, lb, n = len(A), len(B), len(matches)
             
             p_a = (n / la * 100) if la > 0 else 0
             p_b = (n / lb * 100) if lb > 0 else 0
             
             # Переводим в стадию ожидания формата
-            state[uid]["stage"] = "await_format"
+            comparison["stage"] = "await_format"
             
             markup = types.InlineKeyboardMarkup(row_width=2)
             markup.add(types.InlineKeyboardButton("📄 TXT", callback_data="get_txt"), types.InlineKeyboardButton("📊 CSV", callback_data="get_csv"),
@@ -290,7 +487,20 @@ def start_comparison(m, uid):
                 f"<i>Выберите формат для списка совпадений:</i>",
                 m.chat.id, status, reply_markup=markup
             )
-        except Exception as e: bot.send_message(m.chat.id, "❌ Произошла системная ошибка.")
+        except PlaylistReadError as exc:
+            if state.get(uid) is not comparison:
+                return
+            if side == "a":
+                reset_state(uid)
+                retry = "Пришлите первую ссылку или файл."
+            else:
+                comparison.update(stage="await_b", a_tracks=A_raw, b_service=None, b_url=None, b_tracks=None)
+                retry = "Пришлите вторую ссылку или файл."
+            bot.edit_message_text(f"❌ {html.escape(str(exc))}\n\n{retry}", m.chat.id, status)
+        except Exception:
+            if state.get(uid) is comparison:
+                reset_state(uid)
+                bot.send_message(m.chat.id, "❌ Произошла системная ошибка. Пришлите первую ссылку или файл.")
     threading.Thread(target=work).start()
 
 @bot.callback_query_handler(func=lambda call: True)
